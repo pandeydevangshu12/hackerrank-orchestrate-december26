@@ -11,6 +11,8 @@ from pathlib import Path
 from .engine import RecommendationEngine
 from .output import write_output
 from llm.context import build_reasoning_context
+from llm.creative import CreativeAnalysisService
+from llm.creative_media import CreativeAnalysisCache
 from llm.pipeline import LLMReasoningPipeline, enrich_output_row
 from llm.provider import provider_from_env
 
@@ -22,13 +24,22 @@ def read_requests(path: Path) -> list[dict[str, str]]:
 
 def run(root: Path, source: str, output: Path, *, llm_enabled: bool = False,
         llm_model: str | None = None, llm_timeout: float = 30, llm_retries: int = 2,
-        llm_provider=None) -> dict:
+        llm_provider=None, creative_analysis_enabled: bool = False,
+        creative_cache_path: Path | None = None, max_images_per_request: int = 2,
+        max_videos_per_request: int = 1, max_frames_per_video: int = 4,
+        max_media_file_mb: int = 20, max_media_width: int = 1280,
+        max_media_height: int = 720, max_creative_provider_calls: int = 20,
+        ffmpeg: str | None = None,
+        ffprobe: str | None = None) -> dict:
+    if creative_analysis_enabled and not llm_enabled:
+        raise ValueError("creative analysis requires --llm-enabled")
     input_path = root / "dataset" / ("sample_marketing_requests.csv" if source == "sample" else "marketing_requests.csv")
     requests = read_requests(input_path)
     engine = RecommendationEngine(root)
     pipeline = None
     provider = None
     llm_summary = None
+    creative_service = None
     if llm_enabled:
         provider = llm_provider or provider_from_env(model=llm_model, timeout=llm_timeout, retries=llm_retries)
         pipeline = LLMReasoningPipeline(provider)
@@ -47,6 +58,19 @@ def run(root: Path, source: str, output: Path, *, llm_enabled: bool = False,
             "requests_with_experiment_proposals": 0,
             "request_failures": [],
         }
+        if creative_analysis_enabled:
+            creative_service = CreativeAnalysisService(
+                dataset_root=root / "dataset", provider=provider,
+                cache=CreativeAnalysisCache(creative_cache_path or root / "outputs" / "phase5b" / "creative_cache.sqlite3"),
+                max_images_per_request=max_images_per_request,
+                max_videos_per_request=max_videos_per_request,
+                max_frames_per_video=max_frames_per_video,
+                max_file_bytes=max(1, int(max_media_file_mb)) * 1_000_000,
+                max_width=max_media_width, max_height=max_media_height,
+                max_provider_calls_total=max_creative_provider_calls,
+                ffmpeg=ffmpeg, ffprobe=ffprobe, timeout_seconds=max(1, int(llm_timeout)),
+            )
+            llm_summary["creative_analysis"] = {"enabled": True}
     rows, budgets = [], {}
     failures = 0
     primary_blocked = 0
@@ -58,6 +82,17 @@ def run(root: Path, source: str, output: Path, *, llm_enabled: bool = False,
         if pipeline is not None:
             llm_summary["requests_processed"] += 1
             try:
+                if creative_service is not None:
+                    engine_context = engine.last_reasoning_context
+                    brief = engine_context.get("campaign_brief", {})
+                    if isinstance(brief, dict):
+                        brief = brief.get("text", "")
+                    engine_context["creative_analyses"] = creative_service.analyze_candidates(
+                        engine_context.get("eligible_candidates", []),
+                        campaign_id=request.get("campaign_id", ""),
+                        audience_context={"campaign_brief": brief,
+                                          "request_text": request.get("request_text", "")},
+                    )
                 context = build_reasoning_context(request, row, engine.last_reasoning_context)
                 outcome = pipeline.reason(context)
             except Exception as exc:
@@ -119,6 +154,12 @@ def run(root: Path, source: str, output: Path, *, llm_enabled: bool = False,
             "metrics_blocked": primary_blocked + secondary_blocked,
             "candidate_diagnostics": dict(sorted(candidate_totals.items())), "path": str(output)}
     if llm_summary is not None:
+        if creative_service is not None:
+            llm_summary["creative_analysis"] = {
+                "enabled": True,
+                "provider_status": "available" if provider.available and callable(getattr(provider, "generate_multimodal", None)) else "disabled_or_unsupported",
+                **creative_service.stats.to_dict(),
+            }
         summary["llm"] = llm_summary
     return summary
 
@@ -134,12 +175,33 @@ def main() -> None:
     parser.add_argument("--llm-model", help="Model name for the OpenAI-compatible provider.")
     parser.add_argument("--llm-timeout", type=float, default=30, help="Provider timeout in seconds (default: 30).")
     parser.add_argument("--llm-retries", type=int, default=2, help="Provider retries for transient errors (default: 2).")
+    parser.add_argument("--creative-analysis-enabled", action="store_true", help="Opt in to bounded JPG/MP4 analysis for eligible ads; requires --llm-enabled.")
+    parser.add_argument("--creative-cache", type=Path, help="SQLite creative analysis cache path.")
+    parser.add_argument("--max-images-per-request", type=int, default=2)
+    parser.add_argument("--max-videos-per-request", type=int, default=1)
+    parser.add_argument("--max-frames-per-video", type=int, default=4)
+    parser.add_argument("--max-media-file-mb", type=int, default=20)
+    parser.add_argument("--max-media-width", type=int, default=1280)
+    parser.add_argument("--max-media-height", type=int, default=720)
+    parser.add_argument("--max-creative-provider-calls", type=int, default=20,
+                        help="Maximum total multimodal provider calls across this run (default: 20).")
+    parser.add_argument("--ffmpeg", help="Optional explicit FFmpeg executable path.")
+    parser.add_argument("--ffprobe", help="Optional explicit ffprobe executable path.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     default_name = "sample_output.csv" if args.source == "sample" else "output.csv"
     output = args.output or args.root / "outputs" / "phase3_mvp" / default_name
     summary = run(args.root, args.source, output, llm_enabled=args.llm_enabled,
-                  llm_model=args.llm_model, llm_timeout=args.llm_timeout, llm_retries=args.llm_retries)
+                  llm_model=args.llm_model, llm_timeout=args.llm_timeout, llm_retries=args.llm_retries,
+                  creative_analysis_enabled=args.creative_analysis_enabled,
+                  creative_cache_path=args.creative_cache,
+                  max_images_per_request=args.max_images_per_request,
+                  max_videos_per_request=args.max_videos_per_request,
+                  max_frames_per_video=args.max_frames_per_video,
+                  max_media_file_mb=args.max_media_file_mb,
+                  max_media_width=args.max_media_width, max_media_height=args.max_media_height,
+                  max_creative_provider_calls=args.max_creative_provider_calls,
+                  ffmpeg=args.ffmpeg, ffprobe=args.ffprobe)
     if args.summary:
         args.summary.parent.mkdir(parents=True, exist_ok=True)
         args.summary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

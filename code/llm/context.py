@@ -28,6 +28,9 @@ def build_engine_context(package, candidates, candidate_stats, primary_eval, sec
         candidate_rows.append({
             "candidate_id": candidate.ad_id,
             "scope_id": candidate.scope.get("scope_id"),
+            "campaign_id": ad.get("campaign_id"),
+            "ad_source": ad.get("ad_source"),
+            "media_path": ad.get("media_path"),
             "eligible_scope": {key: _clip(candidate.scope.get(key), 120) for key in
                                ("country", "region", "audience", "platform", "channel", "device", "os", "language", "age_band")
                                if candidate.scope.get(key) not in (None, "")},
@@ -62,6 +65,7 @@ def build_engine_context(package, candidates, candidate_stats, primary_eval, sec
             "note": "Candidates here passed the operational scope/ad/capacity screen only. They are not executable without confirmed metric and all requested constraint gates.",
         },
         "metric_blockers": metric_blockers,
+        "creative_analyses": [],
         "evidence_status_by_id": status_by_id,
         # The current ab_tests source records arm assignments but no authoritative
         # finalized outcome field, so none is represented as a completed result.
@@ -87,6 +91,16 @@ def build_reasoning_context(request: dict[str, Any], output_row: dict[str, str],
             "detail": _clip(ref.get("detail", ""), 400),
             "request_id": request.get("case_id"),
             "status": evidence_meta.get(ref["source_id"], "context_only"),
+        })
+    creative_analyses = engine_context.get("creative_analyses", [])
+    for analysis in creative_analyses[:10]:
+        context_refs.append({
+            "source_id": analysis["creative_id"],
+            "detail": f"Qualitative {analysis.get('media_type')} observations for asset {analysis.get('asset_reference')}; not performance evidence.",
+            "request_id": request.get("case_id"),
+            "status": "qualitative_only" if analysis.get("analysis_status") == "analyzed" else "creative_analysis_unavailable",
+            "kind": "creative_analysis", "ad_id": analysis.get("ad_id"),
+            "campaign_id": analysis.get("campaign_id"),
         })
     brief = engine_context.get("campaign_brief")
     if isinstance(brief, dict):
@@ -117,6 +131,7 @@ def build_reasoning_context(request: dict[str, Any], output_row: dict[str, str],
         "allocations": allocations,
         "unallocated_budget_usd": output_row.get("unallocated_budget_usd"),
         "creative_metadata": creative,
+        "creative_analyses": creative_analyses[:10],
         "existing_comparisons": comparisons,
         "evidence_references": context_refs,
         "completed_comparison_ids": engine_context.get("completed_comparison_ids", []),
@@ -129,12 +144,14 @@ def build_reasoning_context(request: dict[str, Any], output_row: dict[str, str],
     )[:40]
     result["allocations"] = sorted(result["allocations"], key=lambda item: (str(item.get("ad_variant_id")), str(item.get("allocation_usd"))))[:40]
     result["creative_metadata"] = result["creative_metadata"][:20]
+    result["creative_analyses"] = result["creative_analyses"][:10]
     result["existing_comparisons"] = result["existing_comparisons"][:20]
     truncated = {
         "eligible_candidates": max(0, len(engine_context.get("eligible_candidates", [])) - len(result["eligible_candidates"])),
         "deterministic_metrics": max(0, len(metrics) - len(result["deterministic_metrics"])),
         "allocations": max(0, len(allocations) - len(result["allocations"])),
         "creative_metadata": max(0, len(creative) - len(result["creative_metadata"])),
+        "creative_analyses": max(0, len(engine_context.get("creative_analyses", [])) - len(result["creative_analyses"])),
         "existing_comparisons": max(0, len(comparisons) - len(result["existing_comparisons"])),
         "evidence_references": max(0, len(refs) - len(result["evidence_references"])),
     }
@@ -144,6 +161,7 @@ def build_reasoning_context(request: dict[str, Any], output_row: dict[str, str],
         result["campaign_brief"] = _clip(result["campaign_brief"], 1000)
     trim_fields = (
         ("evidence_references", 10), ("existing_comparisons", 0), ("creative_metadata", 0),
+        ("creative_analyses", 0),
         ("deterministic_metrics", 1), ("allocations", 1), ("eligible_candidates", 1),
     )
     for field, minimum in trim_fields:

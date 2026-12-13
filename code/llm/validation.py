@@ -17,7 +17,7 @@ class ValidationIssue:
 
 
 _CAUSAL = re.compile(r"\b(caused|causes|causal(?:ly)?|drove|drives|resulted in|led to|proves? that)\b", re.I)
-_PERFORMANCE_CLAIM = re.compile(r"\b(outperform(?:ed|s)?|higher(?: than)?|lower(?: than)?|increas(?:ed|es|ing)|decreas(?:ed|es|ing)|improv(?:ed|es|ing)|reduc(?:ed|es|ing)|achieved|recorded|generated|delivered|winner|beat|best|worst|better than|worse than|stronger|weaker|most effective|least effective)\b", re.I)
+_PERFORMANCE_CLAIM = re.compile(r"\b(ctr|conversion(?:s| rate)?|revenue|roi|outperform(?:ed|s)?|higher(?: than)?|lower(?: than)?|increas(?:ed|es|ing)|decreas(?:ed|es|ing)|improv(?:ed|es|ing)|reduc(?:ed|es|ing)|achieved|recorded|generated|delivered|winner|beat|best|worst|better than|worse than|stronger|weaker|most effective|least effective)\b", re.I)
 _ALLOCATION_DIRECTIVE = re.compile(r"\b(recommend(?:s|ed)?|should|must|increase|decrease|shift|move|reallocate|allocate|fund|spend|direct|put|place|assign)\b.{0,100}\b(budget|spend|allocation|funding|ad_[A-Za-z0-9_-]+|candidate)\b", re.I)
 _EXECUTABLE_CANDIDATE_CLAIM = re.compile(r"\b(executable|allocatable|ready to fund|eligible to fund|approved for allocation|ready to scale)\b", re.I)
 _AD_ID = re.compile(r"\bad_[A-Za-z0-9_-]+\b")
@@ -81,6 +81,23 @@ def validate_response(response: LLMResponse, context: dict[str, Any]) -> list[Va
                 refs.get(ref, {}).get("status") != "confirmed" for ref in item["evidence_refs"]):
             issues.append(ValidationIssue("unsupported_confirmed_creative_claim", f"creative_recommendations[{i}]",
                                           "confirmed creative claims cannot cite pending or unavailable evidence"))
+        visual_refs = [ref for ref in item["evidence_refs"] if refs.get(ref, {}).get("kind") == "creative_analysis"]
+        for creative_ref in visual_refs:
+            details = refs.get(creative_ref, {})
+            if details.get("ad_id") != candidate_id or details.get("campaign_id") != context["request"].get("campaign_id"):
+                issues.append(ValidationIssue("creative_asset_mapping_mismatch", f"creative_recommendations[{i}]",
+                                              "creative analysis reference does not belong to the recommended ad and campaign"))
+            if details.get("status") != "qualitative_only":
+                issues.append(ValidationIssue("creative_analysis_unavailable", f"creative_recommendations[{i}]",
+                                              "unavailable creative analyses cannot support a recommendation"))
+            if item["evidence_strength"] == "confirmed":
+                issues.append(ValidationIssue("creative_is_not_performance_evidence", f"creative_recommendations[{i}]",
+                                              "visual observations cannot confirm marketing performance"))
+        available_creatives = {analysis.get("creative_id") for analysis in context.get("creative_analyses", [])
+                               if analysis.get("analysis_status") == "analyzed" and analysis.get("ad_id") == candidate_id}
+        if candidate_id is not None and available_creatives and not available_creatives.intersection(visual_refs):
+            issues.append(ValidationIssue("creative_recommendation_missing_asset_reference", f"creative_recommendations[{i}]",
+                                          "recommendation for an analyzed ad must cite its matching creative_id"))
     for item in response.experiment_proposals:
         # Status is schema-locked to proposed. Text is not allowed to describe a proposal as completed.
         combined = " ".join(str(v) for v in item.values())

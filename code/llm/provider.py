@@ -28,6 +28,11 @@ class LLMProvider(Protocol):
     def generate(self, system_prompt: str, user_prompt: str) -> str: ...
 
 
+class MultimodalLLMProvider(LLMProvider, Protocol):
+    def generate_multimodal(self, system_prompt: str, user_prompt: str,
+                            images: list[dict[str, str]]) -> str: ...
+
+
 @dataclass
 class DisabledProvider:
     reason: str = "LLM provider is disabled or credentials are unavailable."
@@ -47,9 +52,19 @@ class MockProvider:
         self.responses = list(responses)
         self.model = model
         self.calls: list[tuple[str, str]] = []
+        self.multimodal_calls: list[tuple[str, str, list[dict[str, str]]]] = []
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:
         self.calls.append((system_prompt, user_prompt))
+        return self._next_response()
+
+    def generate_multimodal(self, system_prompt: str, user_prompt: str,
+                            images: list[dict[str, str]]) -> str:
+        self.calls.append((system_prompt, user_prompt))
+        self.multimodal_calls.append((system_prompt, user_prompt, list(images)))
+        return self._next_response()
+
+    def _next_response(self) -> str:
         if not self.responses:
             raise ProviderError("MockProvider has no response configured.")
         response = self.responses.pop(0)
@@ -72,14 +87,31 @@ class OpenAICompatibleProvider:
         self.retries = max(0, min(int(retries), 5))
 
     def generate(self, system_prompt: str, user_prompt: str) -> str:
+        return self._complete([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ])
+
+    def generate_multimodal(self, system_prompt: str, user_prompt: str,
+                            images: list[dict[str, str]]) -> str:
+        content: list[dict] = [{"type": "text", "text": user_prompt}]
+        for image in images:
+            encoded = image["data_base64"]
+            content.append({"type": "image_url", "image_url": {
+                "url": f"data:{image.get('mime_type', 'image/jpeg')};base64,{encoded}",
+                "detail": "low",
+            }})
+        return self._complete([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": content},
+        ])
+
+    def _complete(self, messages: list[dict]) -> str:
         payload = json.dumps({
             "model": self.model,
             "temperature": 0,
             "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": messages,
         }).encode("utf-8")
         request = Request(self.endpoint, data=payload, method="POST", headers={
             "Authorization": f"Bearer {self._api_key}",
